@@ -1138,7 +1138,7 @@ public final class MeetingNamer {
             onError: { [weak self] _ in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        Task { await self?.finish() }
+                        let _: Task<Void, Never> = Task { await self?.finish() }
                     }
                 }
             },
