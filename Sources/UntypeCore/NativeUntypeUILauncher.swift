@@ -152,7 +152,14 @@ private final class UntypeAppDelegate: NSObject, NSApplicationDelegate, NSWindow
             model?.prepareAssistantMeeting()
             assistantWindow?.show()
         }
-        let transcriptionWindow = UntypeTranscriptionWindowController(feed: model.transcriptFeed, openAssistant: { [weak model] in
+        // The meeting's action items, each one handed to Claude Code (plan-080).
+        model.actionItems.onFind = { [weak model] in
+            model?.findActionItems()
+        }
+        model.actionItems.onLaunch = { [weak model] item in
+            model?.launchClaude(on: item)
+        }
+        let transcriptionWindow = UntypeTranscriptionWindowController(feed: model.transcriptFeed, actionItems: model.actionItems, openAssistant: { [weak model] in
             model?.showAssistantWindow?()
         })
         self.transcriptionWindow = transcriptionWindow
@@ -412,6 +419,8 @@ final class UntypeUIModel: ObservableObject {
     /// The running session takes its audio from the meeting's microphone.
     /// The live transcript of the meeting, for the transcription window.
     let transcriptFeed = MeetingTranscriptFeed()
+    /// The action items found in that transcript (plan-080).
+    let actionItems = MeetingActionItemsModel()
     var showTranscriptionWindow: (() -> Void)?
     /// The meeting assistant: answers questions about the meeting being
     /// recorded, or the last one (plan-078).
@@ -2729,6 +2738,7 @@ final class UntypeUIModel: ObservableObject {
             do {
                 // Before the start: the first words can come while it connects.
                 transcriptFeed.begin(meetingName: "")
+                actionItems.reset()
                 try await meetingRecorder.start(options: options)
                 transcriptFeed.setMeetingFolder(meetingRecorder.folder)
                 assistant.setMeeting(folder: meetingRecorder.folder, recording: true)
@@ -7616,5 +7626,82 @@ private func uiDiagnosticLine(_ error: Error) -> String {
         return error.diagnosticLine
     }
     return "unknown: \(error.localizedDescription)"
+}
+// MARK: Meeting action items (plan-080)
+
+extension UntypeUIModel {
+    /// Reads the transcript so far with the LLM of Settings → LLM, lists
+    /// its action items and saves them in the meeting folder.
+    func findActionItems() {
+        let transcript = transcriptFeed.text(for: .both)
+        guard !transcript.isEmpty else {
+            actionItems.failed("Nothing transcribed yet.")
+            return
+        }
+        let llm: LLMConfig
+        do {
+            llm = try meetingOptions().llm
+        } catch {
+            actionItems.failed("The LLM is not set up: \(error.localizedDescription)")
+            return
+        }
+        let name = transcriptFeed.meetingName
+        let folder = transcriptFeed.meetingFolder
+        let generation = actionItems.generation
+        Task { @MainActor [weak self] in
+            let model: TextRefining
+            do {
+                guard let built = try LLMRefinerFactory.makeAsker(config: llm, systemPrompt: MeetingActionItems.systemPrompt) else {
+                    self?.actionItems.failed("Finding action items needs an LLM: turn it on in Settings → LLM.")
+                    return
+                }
+                model = built
+            } catch {
+                self?.actionItems.failed("The LLM is not set up: \(error.localizedDescription)")
+                return
+            }
+            defer { model.dispose() }
+            self?.appendEvent("diagnostic.info: [untype] meeting action items: reading \(transcript.count) characters of transcript with \(llm.provider.rawValue) \(llm.model)")
+            do {
+                let items = try await MeetingActionItems.extract(transcript: transcript, meetingName: name, model: model)
+                // A new recording started meanwhile: these items are not its.
+                guard let self, self.actionItems.generation == generation else {
+                    return
+                }
+                self.actionItems.finished(items)
+                if let folder = self.transcriptFeed.meetingFolder ?? folder {
+                    do {
+                        try MeetingActionItems.save(items, in: folder)
+                    } catch {
+                        self.appendEvent("diagnostic.warning: [untype] meeting action items could not be saved: \(error.localizedDescription)")
+                    }
+                }
+                self.appendEvent("diagnostic.info: [untype] meeting action items found: \(items.count)")
+            } catch {
+                guard self?.actionItems.generation == generation else {
+                    return
+                }
+                self?.actionItems.failed("The action items could not be found: \(error.localizedDescription)")
+                self?.appendEvent("diagnostic.warning: [untype] meeting action items failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Opens a Terminal window with Claude Code started on `item`, in the
+    /// meeting folder.
+    func launchClaude(on item: MeetingActionItem) {
+        guard let folder = transcriptFeed.meetingFolder else {
+            actionItems.noteLaunch(item, error: "The meeting folder is not known yet.")
+            return
+        }
+        do {
+            try ClaudeActionLauncher.launch(item, meetingName: transcriptFeed.meetingName, folder: folder)
+            actionItems.noteLaunch(item, error: nil)
+            appendEvent("diagnostic.info: [untype] Claude started on meeting action item \(item.id) in \(folder.lastPathComponent)")
+        } catch {
+            actionItems.noteLaunch(item, error: "Claude could not be started: \(error.localizedDescription)")
+            appendEvent("diagnostic.warning: [untype] Claude could not be started on a meeting action item: \(error.localizedDescription)")
+        }
+    }
 }
 #endif

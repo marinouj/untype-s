@@ -286,11 +286,13 @@ public final class MeetingTranscriptFeed: ObservableObject {
 final class UntypeTranscriptionWindowController: NSObject {
     private static let frameAutosaveName = "untype.transcriptionWindow.v1"
     private let feed: MeetingTranscriptFeed
+    private let actionItems: MeetingActionItemsModel
     private let openAssistant: () -> Void
     private var window: NSWindow?
 
-    init(feed: MeetingTranscriptFeed, openAssistant: @escaping () -> Void) {
+    init(feed: MeetingTranscriptFeed, actionItems: MeetingActionItemsModel, openAssistant: @escaping () -> Void) {
         self.feed = feed
+        self.actionItems = actionItems
         self.openAssistant = openAssistant
     }
 
@@ -310,7 +312,7 @@ final class UntypeTranscriptionWindowController: NSObject {
         window.title = "Transcription"
         window.contentMinSize = NSSize(width: 500, height: 260)
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: UntypeTranscriptionView(feed: feed, openAssistant: openAssistant))
+        window.contentView = NSHostingView(rootView: UntypeTranscriptionView(feed: feed, actionItems: actionItems, openAssistant: openAssistant))
         if !window.setFrameUsingName(Self.frameAutosaveName) {
             window.center()
         }
@@ -323,6 +325,8 @@ struct UntypeTranscriptionView: View {
     private static let bottomID = "transcription-bottom"
 
     @ObservedObject var feed: MeetingTranscriptFeed
+    /// The meeting's action items (plan-080).
+    @ObservedObject var actionItems: MeetingActionItemsModel
     /// Opens the meeting assistant (plan-078).
     var openAssistant: () -> Void = {}
     /// `TranscriptionChannel` raw value.
@@ -337,6 +341,8 @@ struct UntypeTranscriptionView: View {
     @State private var dropTargeted = false
     /// The row the user asked to delete, until they confirm.
     @State private var pendingDelete: TranscriptionRow?
+    /// The action items sheet is open.
+    @State private var showsActionItems = false
 
     private var channel: TranscriptionChannel {
         TranscriptionChannel(rawValue: channelValue) ?? .both
@@ -371,6 +377,13 @@ struct UntypeTranscriptionView: View {
             }
         } message: {
             Text(deleteMessage)
+        }
+        .sheet(isPresented: $showsActionItems) {
+            MeetingActionItemsView(
+                model: actionItems,
+                hasTranscript: !feed.lines(for: .both).isEmpty,
+                close: { showsActionItems = false }
+            )
         }
     }
 
@@ -447,6 +460,17 @@ struct UntypeTranscriptionView: View {
             }
             .controlSize(.small)
             .help("Ask the meeting assistant about this meeting: it reads the transcript and the attachments")
+            Button {
+                showsActionItems = true
+                if !actionItems.searched, !actionItems.isFinding, !feed.lines(for: .both).isEmpty {
+                    actionItems.find()
+                }
+            } label: {
+                Label("Action items", systemImage: "checklist")
+            }
+            .labelStyle(.iconOnly)
+            .controlSize(.small)
+            .help("Find the action items of this meeting, and start Claude Code on any of them")
             Button {
                 copyTranscript()
             } label: {
